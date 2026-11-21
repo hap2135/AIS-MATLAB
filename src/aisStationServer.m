@@ -438,7 +438,7 @@ classdef aisStationServer < handle
             end
             geolimits(map, [40.62 40.84], [-74.10 -73.90]);
             hold(map, 'on');
-            tbl = uitable(g, 'ColumnSortable', true);
+            tbl = uitable(g, 'ColumnSortable', true, 'ColumnWidth', {75, 35, 95, 45, 70, 'auto'});
             obj.ui = struct('figure', fig, 'status', status, 'map', map, 'table', tbl, 'shown', -1);
             obj.refreshUI();
         end
@@ -463,7 +463,9 @@ classdef aisStationServer < handle
             if ~isempty(obj.recent)
                 r = cell2table(flipud(obj.recent), 'VariableNames', {'time UTC', 'ch', 'mmsi', 'type', 'level dB', 'message'});
                 r.mmsi = uint32(r.mmsi);
+                r.("level dB") = compose("%.1f", r.("level dB"));
                 obj.ui.table.Data = r;
+                scroll(obj.ui.table, 'top');        % newest first, keep it in view
             end
             drawnow limitrate
         end
