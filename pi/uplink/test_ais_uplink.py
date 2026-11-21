@@ -117,6 +117,23 @@ class SpoolTests(TmpDir):
         self.assertEqual(len(rows), 100)
         self.assertEqual(rows[-1]["i"], 99)
 
+    def test_rows_handed_to_publisher_survive_abrupt_kill(self):
+        # If an uncommitted row were sent and acknowledged, a power cut would lose it and its seq
+        # would be reused after reboot; the PC would then discard the new message as a duplicate.
+        code = ("import sys,time; sys.path.insert(0, %r); import ais_uplink as up\n"
+                "s = up.Spool(%r)\n"
+                "for i in range(3): s.add('ais', {'i': i})\n"
+                "s.commit(); s.add('ais', {'i': 3})\n"
+                "print(max(r['seq'] for r in s.pending('ais', 10)), flush=True); time.sleep(60)\n") % (
+            os.path.dirname(up.__file__), self.db)
+        p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        handed_out = int(p.stdout.readline())
+        p.send_signal(signal.SIGKILL)
+        p.wait()
+        s = up.Spool(self.db)
+        self.assertEqual(max(r["seq"] for r in s.pending("ais", 10)), handed_out)
+        self.assertEqual(s.add("ais", {"i": 4}), handed_out + 1)
+
 
 class FakeTarget:
     def __init__(self, fail_times=0, ack_partial=None):

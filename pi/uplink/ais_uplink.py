@@ -113,8 +113,10 @@ class Spool:
             return seq
 
     def pending(self, kind, limit):
+        """Oldest unsent rows. Commits first: never hand out a row (or seq) a power cut could undo."""
         with self.lock:
-            rows = self.db.execute("SELECT seq, body FROM msgs WHERE kind=? AND sent=0 ORDER BY seq LIMIT ?",
+            self.commit()
+            rows =self.db.execute("SELECT seq, body FROM msgs WHERE kind=? AND sent=0 ORDER BY seq LIMIT ?",
                                    (kind, limit)).fetchall()
         return [dict({"seq": seq}, **json.loads(body)) for seq, body in rows]
 
