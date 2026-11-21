@@ -1,0 +1,9 @@
+// ais-uplink may restart AIS-catcher (silent-dongle recovery) and nothing else.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "ais-catcher.service" &&
+        action.lookup("verb") == "restart" &&
+        subject.user == "aisuplink") {
+        return polkit.Result.YES;
+    }
+});

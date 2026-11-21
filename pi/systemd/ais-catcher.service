@@ -1,0 +1,19 @@
+[Unit]
+Description=AIS-catcher receiver (RTL-SDR -> JSON NMEA on UDP 127.0.0.1:10110)
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+User=aiscatcher
+Group=aiscatcher
+SupplementaryGroups=plugdev
+ExecStart=/usr/bin/AIS-catcher -C /etc/AIS-catcher/config.json -v 60
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

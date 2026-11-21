@@ -1,0 +1,21 @@
+{
+  "config": "aiscatcher",
+  "version": 1,
+  "receiver": [
+    {
+      "serial": "35894960",
+      "rtlsdr": {
+        "tuner": "32.8",
+        "rtlagc": "off"
+      }
+    }
+  ],
+  "screen": "0",
+  "udp": [
+    {
+      "host": "127.0.0.1",
+      "port": "10110",
+      "msgformat": "JSON_NMEA"
+    }
+  ]
+}

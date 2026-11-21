@@ -1,0 +1,24 @@
+[Unit]
+Description=ais-uplink (spool AIS-catcher messages and forward them with acknowledgements)
+Wants=network-online.target
+After=network-online.target ais-catcher.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=aisuplink
+Group=aisuplink
+ExecStart=/usr/bin/python3 /opt/ais-uplink/ais_uplink.py --config /etc/ais-uplink/config.json
+Restart=always
+RestartSec=5
+WatchdogSec=120
+StateDirectory=ais-uplink
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
