@@ -61,7 +61,8 @@ for f = files'
         mmsi(end+1, 1) = m.mmsi; %#ok<AGROW>
         t(end+1, 1) = datetime(r.time, 'InputFormat', 'yyyy-MM-dd''T''HH:mm:ss.SSS''Z''', ...
             'TimeZone', 'UTC'); %#ok<AGROW>
-        snr(end+1, 1) = r.snrDb; %#ok<AGROW>
+        snr(end+1, 1) = NaN; %#ok<AGROW> % null when the log has no SNR (Pi station)
+        if isnumeric(r.snrDb) && isscalar(r.snrDb), snr(end) = r.snrDb; end
         [la, lo] = deal(NaN);
         if ~ismember(m.type, noPosition) && isfield(m, 'latitude') && isnumeric(m.latitude) ...
                 && ~isempty(m.latitude) && abs(m.latitude) <= 90 && abs(m.longitude) <= 180

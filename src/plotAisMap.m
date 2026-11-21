@@ -29,7 +29,7 @@ for k = 1:numel(recs)
         continue                                    % no position (JSON null decodes as [])
     end
     rows{k} = {datetime(recs{k}.time, 'InputFormat', 'yyyy-MM-dd''T''HH:mm:ss.SSS''Z''', 'TimeZone', 'UTC'), ...
-        m.mmsi, m.type, m.latitude, m.longitude, field(m, 'speedOverGround'), recs{k}.snrDb};
+        m.mmsi, m.type, m.latitude, m.longitude, field(m, 'speedOverGround'), field(recs{k}, 'snrDb')};
 end
 rows = vertcat(rows{:});
 if isempty(rows)

@@ -130,18 +130,32 @@ title(sx, 'Speed over ground reported in each message');
 % Signal-to-noise ratio of each decoded message
 nx = nexttile(layout, 6);
 hold(nx, 'on');
-snrDots = scatter(nx, track.Time, track.snrDb, 30, elapsedMin, 'filled', 'MarkerEdgeColor', 'w');
+% Pi station logs (AIS-catcher) have no SNR, only the signal level: plot that instead.
+hasSnr = any(~isnan(track.snrDb));
+if hasSnr
+    strength = track.snrDb;
+else
+    strength = track.levelDb;
+end
+snrDots = scatter(nx, track.Time, strength, 30, elapsedMin, 'filled', 'MarkerEdgeColor', 'w');
 addTips(snrDots, track, zoneText);
 colormap(nx, parula);
-plot(nx, track.Time, movmean(track.snrDb, minutes(2), 'SamplePoints', track.Time), ...
+plot(nx, track.Time, movmean(strength, minutes(2), 'omitnan', 'SamplePoints', track.Time), ...
     'Color', [0.2 0.2 0.2], 'LineWidth', 2);
-yline(nx, min(track.snrDb), ':', sprintf('weakest decoded: %.1f dB', min(track.snrDb)), ...
-    'Color', [0.85 0.33 0.1], 'LineWidth', 1.5, 'LabelHorizontalAlignment', 'right', ...
-    'LabelVerticalAlignment', 'bottom');
-ylim(nx, [0 max(track.snrDb) + 5]);
-ylabel(nx, 'SNR (dB)');
+if any(~isnan(strength))
+    yline(nx, min(strength), ':', sprintf('weakest decoded: %.1f dB', min(strength)), ...
+        'Color', [0.85 0.33 0.1], 'LineWidth', 1.5, 'LabelHorizontalAlignment', 'right', ...
+        'LabelVerticalAlignment', 'bottom');
+end
 grid(nx, 'on');
-title(nx, 'Signal-to-noise ratio of each message (line: 2-minute average)');
+if hasSnr
+    ylim(nx, [0 max(track.snrDb) + 5]);
+    ylabel(nx, 'SNR (dB)');
+    title(nx, 'Signal-to-noise ratio of each message (line: 2-minute average)');
+else
+    ylabel(nx, 'Signal level (dB)');
+    title(nx, 'Signal level of each message (no SNR in this log; line: 2-minute average)');
+end
 
 % Messages per minute
 bx = nexttile(layout, 8);
@@ -174,7 +188,7 @@ for k = 1:numel(lines)
     end
     rows{k} = {datetime(r.time, 'InputFormat', 'yyyy-MM-dd''T''HH:mm:ss.SSS''Z''', 'TimeZone', 'UTC'), ...
         m.type, string(r.channel), m.latitude, m.longitude, field(m, 'speedOverGround'), ...
-        field(m, 'courseOverGround'), field(m, 'trueHeading'), r.snrDb};
+        field(m, 'courseOverGround'), field(m, 'trueHeading'), field(r, 'snrDb'), field(r, 'signalLevelDb')};
 end
 rows = vertcat(rows{:});
 if isempty(rows)
@@ -182,7 +196,7 @@ if isempty(rows)
     return
 end
 track = cell2table(rows, 'VariableNames', {'Time', 'type', 'channel', 'latitude', 'longitude', ...
-    'speed', 'course', 'heading', 'snrDb'});
+    'speed', 'course', 'heading', 'snrDb', 'levelDb'});
 track = sortrows(table2timetable(track), 'Time');
 track.Time.TimeZone = timeZone;
 track.gap = [NaN; seconds(diff(track.Time))];
