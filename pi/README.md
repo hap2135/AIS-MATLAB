@@ -42,6 +42,28 @@ free disk, CPU temperature, AIS-catcher restarts, publish errors, versions.
 The PC replies `{"ack":lastSeq}` after writing the batch to disk, or `{"error":"..."}`. `seq` is
 per kind; the PC de-duplicates on (stationId, kind, seq) and reports gaps.
 
+## HTTPS target (ingest service)
+
+`ais-uplink` can POST batches to the ingest service instead
+([irtlab/ais_retriever](https://github.com/irtlab/ais_retriever): FastAPI on Cloud Run, writes
+Firestore; dashboard [irtlab/ais_retriever_ui](https://github.com/irtlab/ais_retriever_ui)).
+Same batch JSON as above, without `token` in the body: `POST .../ingest` with
+`Authorization: Bearer <INGEST_API_KEY>`. Success is any 2xx with `{"ack": lastSeq}`. Anything else
+(4xx, 5xx, a different ack, a redirect, a timeout) leaves the batch spooled for retry. Batches
+are capped at 500 records (the Firestore batch limit). TLS certificates are verified; plain `http`
+is accepted only for loopback.
+
+Switch on the Pi (the spool and seq numbers carry over; unsent data goes to the new target):
+
+```
+ssh -t ferrydot@100.78.122.20 sudo ~/ais-station/pi/set-target.sh https https://SERVICE.run.app/ingest
+#   (asks for the ingest key; stored in /etc/ais-uplink/ingest-key, 0640 root:aisuplink)
+ssh -t ferrydot@100.78.122.20 sudo ~/ais-station/pi/set-target.sh tcp     # back to the PC
+```
+
+The choice is `/etc/ais-uplink/target.json` (example: `etc/target.https.example.json`), which
+`setup.sh` never overwrites. With HTTPS, `aisStationServer` on the PC receives nothing.
+
 ## Install or update
 
 From the PC (repo root), copy the folder and run setup (asks for the Pi password):

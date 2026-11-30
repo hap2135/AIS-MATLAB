@@ -143,6 +143,9 @@ delete(srv)                    % or close the window; the Pi spools until the ne
 - `snrDb` is null in these logs (AIS-catcher gives signal level, not noise); the plotting tools
   accept that and `plotVesselTrack` shows signal level instead.
 - No Instrument Control Toolbox, so the server is a Java NIO socket polled by a timer.
+- Alternative target: HTTPS POST to the irtlab/ais_retriever ingest service (Cloud Run +
+  Firestore). Switch on the Pi with `sudo ~/ais-station/pi/set-target.sh https <url>` / `tcp`;
+  see `pi/README.md`. Never pipe a sudo password into that script (it reads the key from stdin).
 - Pi tests: `cd ~/ais-station/pi/uplink && python3 -m unittest test_ais_uplink`. PC:
   `runtests('testAisStationServer')`.
 

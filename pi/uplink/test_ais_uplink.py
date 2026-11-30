@@ -247,6 +247,156 @@ class TcpTargetTests(unittest.TestCase):
             up.TcpTarget("127.0.0.1", port, "x", "y", timeout=0.5).send("ais", [{"seq": 1}])
 
 
+class FakeIngest:
+    """Local HTTP stand-in for the /ingest endpoint. mode: ok | wrong-ack | status:<code> | redirect | slow."""
+
+    def __init__(self, mode="ok", token="secret"):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        outer = self
+        self.mode, self.token, self.requests = mode, token, []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append((self.path, dict(self.headers), body))
+                if outer.mode == "slow":
+                    time.sleep(2)
+                if self.headers.get("Authorization") != "Bearer " + outer.token:
+                    return self.reply(401, {"error": "unauthorized"})
+                if outer.mode.startswith("status:"):
+                    return self.reply(int(outer.mode[7:]), {"error": "x"})
+                if outer.mode == "redirect":
+                    self.send_response(307)
+                    self.send_header("Location", "http://127.0.0.1:1/ingest")
+                    self.end_headers()
+                    return
+                ack = body["lastSeq"] - (1 if outer.mode == "wrong-ack" else 0)
+                self.reply(200, {"ack": ack})
+
+            def reply(self, code, obj):
+                data = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d/ingest" % self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class HttpsTargetTests(unittest.TestCase):
+    def serve(self, mode="ok"):
+        srv = FakeIngest(mode)
+        self.addCleanup(srv.close)
+        return srv
+
+    def test_posts_batch_with_bearer_token_and_returns_ack(self):
+        srv = self.serve()
+        t = up.HttpsTarget(srv.url, "ferrydot-01", "secret", timeout=2)
+        recs = [{"seq": 5, "x": 1}, {"seq": 6, "x": 2}]
+        self.assertEqual(t.send("ais", recs), 6)
+        path, headers, body = srv.requests[0]
+        self.assertEqual(path, "/ingest")
+        self.assertEqual(headers["Authorization"], "Bearer secret")
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertNotIn("token", body)                  # the token travels only in the header
+        self.assertEqual((body["kind"], body["stationId"], body["firstSeq"], body["lastSeq"]),
+                         ("ais", "ferrydot-01", 5, 6))
+        self.assertEqual(body["records"], recs)
+
+    def test_incomplete_ack_raises(self):
+        srv = self.serve("wrong-ack")
+        with self.assertRaises(RuntimeError):
+            up.HttpsTarget(srv.url, "s", "secret", timeout=2).send("ais", [{"seq": 1}, {"seq": 2}])
+
+    def test_http_errors_raise(self):
+        for mode in ("status:500", "status:503", "status:400"):
+            srv = self.serve(mode)
+            with self.assertRaises((OSError, RuntimeError)):
+                up.HttpsTarget(srv.url, "s", "secret", timeout=2).send("ais", [{"seq": 1}])
+        srv = self.serve()
+        with self.assertRaises((OSError, RuntimeError)):
+            up.HttpsTarget(srv.url, "s", "wrong-token", timeout=2).send("ais", [{"seq": 1}])
+
+    def test_redirect_is_not_followed(self):
+        srv = self.serve("redirect")
+        with self.assertRaises((OSError, RuntimeError)):
+            up.HttpsTarget(srv.url, "s", "secret", timeout=2).send("ais", [{"seq": 1}])
+        self.assertEqual(len(srv.requests), 1)
+
+    def test_timeout_raises(self):
+        srv = self.serve("slow")
+        with self.assertRaises((OSError, RuntimeError)):
+            up.HttpsTarget(srv.url, "s", "secret", timeout=0.5).send("ais", [{"seq": 1}])
+
+    def test_url_rules(self):
+        for bad in ("http://example.com/ingest", "https://user:pw@example.com/ingest",
+                    "https://example.com/ingest?k=1", "ftp://example.com/ingest"):
+            with self.assertRaises(ValueError, msg=bad):
+                up.HttpsTarget(bad, "s", "t")
+        with self.assertRaises(ValueError):
+            up.HttpsTarget("https://example.com/ingest", "s", "")
+        up.HttpsTarget("https://example.com/ingest", "s", "t")      # remote: HTTPS only
+        up.HttpsTarget("http://127.0.0.1:8080/ingest", "s", "t")    # loopback (tests, tunnels) may be plain
+
+    def test_make_target_https(self):
+        t = up.make_target({"stationId": "s", "token": "t",
+                            "target": {"type": "https", "url": "https://example.com/ingest", "timeout": 7}})
+        self.assertIsInstance(t, up.HttpsTarget)
+        self.assertEqual(t.timeout, 7)
+
+    def test_uplink_caps_batches_at_ingest_limit(self):
+        # Firestore rejects >500 writes per batch: a bigger batch would fail forever and block the spool.
+        with tempfile.TemporaryDirectory() as d:
+            app = up.Uplink({"stationId": "s", "token": "t", "udpPort": 0, "batchSize": 2000,
+                             "spool": os.path.join(d, "spool.db"),
+                             "target": {"type": "https", "url": "https://example.com/ingest"}})
+            self.assertEqual(app.publisher.batch_size, 500)
+            app.udp.close()
+            app.spool.close()
+
+    def test_target_override_file_switches_target_and_token(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = lambda n: os.path.join(d, n)
+            with open(p("token"), "w") as f:
+                f.write("tcp-token\n")
+            with open(p("ingest-key"), "w") as f:
+                f.write("ingest-key\n")
+            cfg = {"stationId": "s", "tokenFile": p("token"), "targetFile": p("target.json"),
+                   "target": {"type": "tcp", "host": "127.0.0.1", "port": 5000}}
+            with open(p("config.json"), "w") as f:
+                json.dump(cfg, f)
+            c = up.load_config(p("config.json"))             # no override file: TCP as configured
+            self.assertEqual((c["target"]["type"], c["token"]), ("tcp", "tcp-token"))
+            with open(p("target.json"), "w") as f:
+                json.dump({"type": "https", "url": "https://example.com/ingest", "tokenFile": p("ingest-key")}, f)
+            c = up.load_config(p("config.json"))
+            self.assertEqual((c["target"]["type"], c["token"]), ("https", "ingest-key"))
+            self.assertIsInstance(up.make_target(c), up.HttpsTarget)
+
+    def test_publisher_keeps_rows_when_ingest_fails(self):
+        srv = self.serve("status:503")
+        with tempfile.TemporaryDirectory() as d:
+            s = up.Spool(os.path.join(d, "spool.db"))
+            s.add("ais", {"i": 0})
+            pub = up.Publisher(s, up.HttpsTarget(srv.url, "s", "secret", timeout=2), kinds=("ais",))
+            self.assertFalse(pub.publish_once())
+            self.assertEqual(s.stats()["backlog"], 1)
+            srv.mode = "ok"
+            self.assertTrue(pub.publish_once())
+            self.assertEqual(s.stats()["backlog"], 0)
+            s.close()
+
+
 class StatsTests(unittest.TestCase):
     def test_minute_counts_and_reference_station(self):
         st = up.RxStats(reference_mmsi=3669982)

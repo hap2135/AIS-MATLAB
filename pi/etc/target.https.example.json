@@ -1,0 +1,6 @@
+{
+  "type": "https",
+  "url": "https://YOUR-SERVICE.run.app/ingest",
+  "timeout": 15,
+  "tokenFile": "/etc/ais-uplink/ingest-key"
+}

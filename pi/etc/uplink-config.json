@@ -1,6 +1,7 @@
 {
   "stationId": "ferrydot-01",
   "tokenFile": "/etc/ais-uplink/token",
+  "targetFile": "/etc/ais-uplink/target.json",
   "udpHost": "127.0.0.1",
   "udpPort": 10110,
   "spool": "/var/lib/ais-uplink/spool.db",

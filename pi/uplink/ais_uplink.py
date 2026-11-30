@@ -21,6 +21,8 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 VERSION = "1.0.0"
 DAY = 86400.0
@@ -204,8 +206,54 @@ class TcpTarget:
             raise
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None                                 # a redirect is an error, never followed
+
+
+class HttpsTarget:
+    """POST each batch as JSON to the ingest service (irtlab/ais_retriever: Cloud Run + Firestore).
+    The token goes in an Authorization: Bearer header. Success = 2xx with {"ack": lastSeq}.
+    HTTPS is required except on loopback (tests, or a local tunnel). Adapted from a friend's
+    https_target.py."""
+
+    MAX_BATCH = 500                                 # Firestore writes at most 500 documents per batch
+
+    def __init__(self, url, station_id, token, timeout=15):
+        p = urlsplit(url)
+        loopback = p.hostname in ("127.0.0.1", "localhost", "::1")
+        if not (p.scheme == "https" or (p.scheme == "http" and loopback)) or not p.hostname \
+                or p.username or p.password or p.query or p.fragment:
+            raise ValueError("ingest URL must be https://host/... without credentials, query or fragment")
+        if not token:
+            raise ValueError("missing ingest token")
+        self.url, self.station_id, self.token, self.timeout = url, station_id, token, timeout
+        self.opener = build_opener(_NoRedirect())   # default TLS certificate verification
+
+    def send(self, kind, records):
+        last = records[-1]["seq"]
+        batch = {"kind": kind, "stationId": self.station_id, "firstSeq": records[0]["seq"],
+                 "lastSeq": last, "records": records}
+        req = Request(self.url, method="POST",
+                      data=json.dumps(batch, separators=(",", ":"), allow_nan=False).encode(),
+                      headers={"Authorization": "Bearer " + self.token,
+                               "Content-Type": "application/json", "Accept": "application/json"})
+        with self.opener.open(req, timeout=self.timeout) as response:   # HTTPError (OSError) on 4xx/5xx
+            if not 200 <= response.status < 300:
+                raise RuntimeError("ingest returned HTTP %d" % response.status)
+            reply = json.loads(response.read(8192))
+        if not isinstance(reply, dict) or type(reply.get("ack")) is not int or reply["ack"] != last:
+            raise RuntimeError("ingest did not acknowledge the whole batch: %r" % (reply,))
+        return last
+
+    def close(self):
+        pass
+
+
 def make_target(cfg):
     t = cfg["target"]
+    if t.get("type") == "https":
+        return HttpsTarget(t["url"], cfg["stationId"], cfg["token"], float(t.get("timeout", 15)))
     if t.get("type", "tcp") == "tcp":
         return TcpTarget(t.get("host", "127.0.0.1"), int(t.get("port", 5000)), cfg["stationId"],
                          cfg["token"], float(t.get("timeout", 15)))
@@ -354,7 +402,9 @@ class Uplink:
         c = self.cfg
         self.spool = Spool(c["spool"], max_age_s=c["maxAgeDays"] * DAY, max_bytes=c["maxBytes"],
                            keep_sent_s=c["keepSentDays"] * DAY)
-        self.publisher = Publisher(self.spool, target or make_target(c), c["batchSize"], c["publishInterval"])
+        target = target or make_target(c)
+        batch = min(int(c["batchSize"]), getattr(target, "MAX_BATCH", int(c["batchSize"])))
+        self.publisher = Publisher(self.spool, target, batch, c["publishInterval"])
         self.stats = RxStats(c["referenceMmsi"])
         self.stop_event = threading.Event()
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -478,6 +528,14 @@ class Uplink:
 def load_config(path):
     with open(path) as f:
         cfg = json.load(f)
+    # Optional Pi-only override (not in git, kept by setup.sh), e.g. the HTTPS ingest target with
+    # its own key: {"type": "https", "url": "https://.../ingest", "tokenFile": "/etc/ais-uplink/ingest-key"}
+    target_file = cfg.get("targetFile")
+    if target_file and os.path.isfile(target_file):
+        with open(target_file) as f:
+            cfg["target"] = json.load(f)
+        if cfg["target"].get("tokenFile"):
+            cfg["token"] = read_text(cfg["target"]["tokenFile"])
     if "tokenFile" in cfg and "token" not in cfg:
         cfg["token"] = read_text(cfg["tokenFile"])
     if not cfg.get("token"):
