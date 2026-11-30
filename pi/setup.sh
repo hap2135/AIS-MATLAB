@@ -2,8 +2,10 @@
 # Install or update the AIS station on the Pi. Idempotent; run from a copy of the repo's pi/ folder:
 #   sudo ./setup.sh
 # Installs the pinned AIS-catcher .deb (held), the service users, configs, systemd units, the polkit
-# rule that lets ais-uplink restart AIS-catcher, and an sshd keep-alive for the PC's reverse tunnel.
-# The token in /etc/ais-uplink/token is created once and never overwritten.
+# rule that lets ais-uplink restart AIS-catcher, and a pinned Python venv for ais-uplink (HTTPS to
+# Cloud Run). Secrets are never installed from the repo: /etc/ais-uplink/token (INGEST_API_KEY) and
+# /etc/ais-auth/* (workload identity federation) are put on the Pi by hand; setup only fixes their
+# permissions and reports what is missing.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }
@@ -33,17 +35,42 @@ install -d -m 0755 /etc/AIS-catcher /opt/ais-uplink /etc/ais-uplink
 install -m 0644 aiscatcher/config.json /etc/AIS-catcher/config.json
 install -m 0755 uplink/ais_uplink.py /opt/ais-uplink/ais_uplink.py
 install -m 0644 etc/uplink-config.json /etc/ais-uplink/config.json
-if [ ! -s /etc/ais-uplink/token ]; then
-    python3 -c 'import secrets; print(secrets.token_hex(24))' > /etc/ais-uplink/token
-    echo "   new token created"
-fi
-chown root:aisuplink /etc/ais-uplink/token
-chmod 0640 /etc/ais-uplink/token
+install -m 0644 etc/uplink.env /etc/ais-uplink/uplink.env
 install -m 0644 systemd/ais-catcher.service systemd/ais-uplink.service /etc/systemd/system/
 install -d -m 0755 /etc/polkit-1/rules.d
 install -m 0644 etc/50-ais-uplink.rules /etc/polkit-1/rules.d/50-ais-uplink.rules
-install -m 0644 etc/sshd-ais-tunnel.conf /etc/ssh/sshd_config.d/50-ais-tunnel.conf
-sshd -t && systemctl reload ssh
+
+echo "== python venv (pinned)"
+VENV=/opt/ais-uplink/venv
+[ -x "$VENV/bin/python" ] || python3 -m venv "$VENV"
+if ! cmp -s uplink/requirements.txt "$VENV/requirements.txt"; then
+    "$VENV/bin/pip" install -q --disable-pip-version-check -r uplink/requirements.txt
+    install -m 0644 uplink/requirements.txt "$VENV/requirements.txt"
+fi
+"$VENV/bin/python" -c "import google.auth, requests, OpenSSL, cryptography; print('   google-auth', google.auth.__version__)"
+
+echo "== remove the old TCP link to the PC"
+rm -f /etc/ais-uplink/target.json /etc/ais-uplink/ingest-key
+if [ -f /etc/ssh/sshd_config.d/50-ais-tunnel.conf ]; then
+    rm -f /etc/ssh/sshd_config.d/50-ais-tunnel.conf
+    sshd -t && systemctl reload ssh
+fi
+
+echo "== secrets (never in git)"
+MISSING=0
+if [ -s /etc/ais-uplink/token ]; then
+    chown root:aisuplink /etc/ais-uplink/token; chmod 0640 /etc/ais-uplink/token
+else
+    echo "   MISSING /etc/ais-uplink/token: put the ingest service's INGEST_API_KEY there"; MISSING=1
+fi
+if [ -d /etc/ais-auth ]; then
+    chown -R root:aisuplink /etc/ais-auth
+    find /etc/ais-auth -type d -exec chmod 0750 {} +
+    find /etc/ais-auth -type f -exec chmod 0640 {} +
+fi
+for f in /etc/ais-auth/wif-direct.json /etc/ais-auth/certificate_config.json; do
+    [ -s "$f" ] || { echo "   MISSING $f (workload identity federation, from the GCP project owner)"; MISSING=1; }
+done
 
 echo "== services"
 systemctl daemon-reload
@@ -51,4 +78,8 @@ systemctl enable ais-catcher.service ais-uplink.service
 systemctl restart ais-catcher.service ais-uplink.service
 sleep 3
 systemctl --no-pager --lines=0 status ais-catcher.service ais-uplink.service | grep -E "●|Active:"
-echo "done. Token for the PC: sudo cat /etc/ais-uplink/token"
+if [ "$MISSING" -eq 1 ]; then
+    echo "done, but secrets are missing: AIS is received and spooled, nothing is published yet."
+else
+    echo "done. Watch publishing: journalctl -u ais-uplink -f"
+fi

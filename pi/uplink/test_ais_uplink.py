@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import ais_uplink as up
 
@@ -163,11 +164,11 @@ class PublisherTests(TmpDir):
         self.assertEqual(t.calls, [("ais", [1, 2, 3]), ("ais", [4, 5, 6]), ("ais", [7]), ("health", [1])])
         self.assertEqual(s.stats()["backlog"], 0)
 
-    def test_unacknowledged_rows_stay_spooled(self):
+    def test_partial_ack_is_a_failure_and_keeps_the_whole_batch(self):
         t = FakeTarget(ack_partial=2)
         s, pub = self.make(5, t, batch=5)
-        pub.publish_once()
-        self.assertEqual([r["seq"] for r in s.pending("ais", 10)], [3, 4, 5])
+        self.assertFalse(pub.publish_once())
+        self.assertEqual([r["seq"] for r in s.pending("ais", 10)], [1, 2, 3, 4, 5])
 
     def test_failure_keeps_rows_and_backs_off(self):
         t = FakeTarget(fail_times=3)
@@ -188,213 +189,122 @@ class PublisherTests(TmpDir):
             pub.failures += 1
         self.assertEqual(pub.next_delay(), 60)
 
+class FakeResponse:
+    def __init__(self, status=201, body=None, text=""):
+        self.status_code, self._body, self.text = status, body, text
 
-class FakeServer(threading.Thread):
-    """Speaks the phase-1 protocol: one JSON batch per line, replies {"ack": lastSeq}."""
-
-    def __init__(self, token="secret", ack=True):
-        super().__init__(daemon=True)
-        self.sock = socket.socket()
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(1)
-        self.port = self.sock.getsockname()[1]
-        self.token, self.ack, self.batches = token, ack, []
-        self.start()
-
-    def run(self):
-        while True:
-            try:
-                conn, _ = self.sock.accept()
-            except OSError:
-                return
-            f = conn.makefile("rwb")
-            for line in f:
-                b = json.loads(line)
-                if b.get("token") != self.token:
-                    f.write(b'{"error":"bad token"}\n'); f.flush(); break
-                self.batches.append(b)
-                if self.ack:
-                    f.write(json.dumps({"ack": b["lastSeq"]}).encode() + b"\n"); f.flush()
-            conn.close()
+    def json(self):
+        return self._body
 
 
-class TcpTargetTests(unittest.TestCase):
-    def test_sends_batch_line_and_returns_ack(self):
-        srv = FakeServer()
-        t = up.TcpTarget("127.0.0.1", srv.port, "ferrydot-01", "secret", timeout=2)
-        recs = [{"seq": 5, "x": 1}, {"seq": 6, "x": 2}]
-        self.assertEqual(t.send("ais", recs), 6)
-        b = srv.batches[0]
-        self.assertEqual((b["kind"], b["stationId"], b["firstSeq"], b["lastSeq"]), ("ais", "ferrydot-01", 5, 6))
-        self.assertEqual(b["records"], recs)
-        self.assertEqual(t.send("ais", [{"seq": 7}]), 7)   # connection is reused
+class FakeSession:
+    """Stands in for requests.Session: records each POST, replies from a queue."""
 
-    def test_bad_token_raises(self):
-        srv = FakeServer()
-        t = up.TcpTarget("127.0.0.1", srv.port, "ferrydot-01", "wrong", timeout=2)
-        with self.assertRaises(Exception):
-            t.send("ais", [{"seq": 1}])
+    def __init__(self, *responses):
+        self.responses, self.posts = list(responses), []
 
-    def test_no_ack_times_out(self):
-        srv = FakeServer(ack=False)
-        t = up.TcpTarget("127.0.0.1", srv.port, "ferrydot-01", "secret", timeout=0.5)
-        with self.assertRaises(Exception):
-            t.send("ais", [{"seq": 1}])
-
-    def test_nobody_listening_raises(self):
-        s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
-        with self.assertRaises(OSError):
-            up.TcpTarget("127.0.0.1", port, "x", "y", timeout=0.5).send("ais", [{"seq": 1}])
-
-
-class FakeIngest:
-    """Local HTTP stand-in for the /ingest endpoint. mode: ok | wrong-ack | status:<code> | redirect | slow."""
-
-    def __init__(self, mode="ok", token="secret"):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        outer = self
-        self.mode, self.token, self.requests = mode, token, []
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                outer.requests.append((self.path, dict(self.headers), body))
-                if outer.mode == "slow":
-                    time.sleep(2)
-                if self.headers.get("Authorization") != "Bearer " + outer.token:
-                    return self.reply(401, {"error": "unauthorized"})
-                if outer.mode.startswith("status:"):
-                    return self.reply(int(outer.mode[7:]), {"error": "x"})
-                if outer.mode == "redirect":
-                    self.send_response(307)
-                    self.send_header("Location", "http://127.0.0.1:1/ingest")
-                    self.end_headers()
-                    return
-                ack = body["lastSeq"] - (1 if outer.mode == "wrong-ack" else 0)
-                self.reply(200, {"ack": ack})
-
-            def reply(self, code, obj):
-                data = json.dumps(obj).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = "http://127.0.0.1:%d/ingest" % self.httpd.server_address[1]
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+    def post(self, url, **kw):
+        self.posts.append((url, kw))
+        return self.responses.pop(0)
 
     def close(self):
-        self.httpd.shutdown()
-        self.httpd.server_close()
+        pass
+
+
+class StubAuth:
+    def __init__(self):
+        self.invalidated = 0
+
+    def get_id_token(self):
+        return "id-token"
+
+    def invalidate(self):
+        self.invalidated += 1
+
+
+ENV = {"AIS_SERVICE_URL": "https://svc.example.run.app", "AIS_SERVICE_ACCOUNT": "sa@p.iam.gserviceaccount.com",
+       "GOOGLE_APPLICATION_CREDENTIALS": "/nonexistent/wif.json"}
 
 
 class HttpsTargetTests(unittest.TestCase):
-    def serve(self, mode="ok"):
-        srv = FakeIngest(mode)
-        self.addCleanup(srv.close)
-        return srv
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, ENV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def test_posts_batch_with_bearer_token_and_returns_ack(self):
-        srv = self.serve()
-        t = up.HttpsTarget(srv.url, "ferrydot-01", "secret", timeout=2)
+    def target(self, *responses):
+        t = up.HttpsTarget("https://svc.example.run.app/ingest", "ferrydot-01", "ingest-key", timeout=2)
+        t.session, t.auth = FakeSession(*responses), StubAuth()
+        return t
+
+    def test_posts_batch_with_api_key_and_cloud_run_identity(self):
+        t = self.target(FakeResponse(201, {"ack": 6}))
         recs = [{"seq": 5, "x": 1}, {"seq": 6, "x": 2}]
         self.assertEqual(t.send("ais", recs), 6)
-        path, headers, body = srv.requests[0]
-        self.assertEqual(path, "/ingest")
-        self.assertEqual(headers["Authorization"], "Bearer secret")
-        self.assertEqual(headers["Content-Type"], "application/json")
-        self.assertNotIn("token", body)                  # the token travels only in the header
-        self.assertEqual((body["kind"], body["stationId"], body["firstSeq"], body["lastSeq"]),
-                         ("ais", "ferrydot-01", 5, 6))
-        self.assertEqual(body["records"], recs)
+        url, kw = t.session.posts[0]
+        self.assertEqual(url, "https://svc.example.run.app/ingest")
+        self.assertEqual(kw["headers"]["Authorization"], "Bearer ingest-key")
+        self.assertEqual(kw["headers"]["X-Serverless-Authorization"], "Bearer id-token")
+        self.assertFalse(kw["allow_redirects"])
+        self.assertEqual(kw["timeout"], 2)
+        body = json.loads(kw["data"])
+        self.assertNotIn("token", body)
+        self.assertEqual((body["kind"], body["stationId"], body["firstSeq"], body["lastSeq"], body["records"]),
+                         ("ais", "ferrydot-01", 5, 6, recs))
 
     def test_incomplete_ack_raises(self):
-        srv = self.serve("wrong-ack")
         with self.assertRaises(RuntimeError):
-            up.HttpsTarget(srv.url, "s", "secret", timeout=2).send("ais", [{"seq": 1}, {"seq": 2}])
+            self.target(FakeResponse(201, {"ack": 1})).send("ais", [{"seq": 1}, {"seq": 2}])
 
-    def test_http_errors_raise(self):
-        for mode in ("status:500", "status:503", "status:400"):
-            srv = self.serve(mode)
-            with self.assertRaises((OSError, RuntimeError)):
-                up.HttpsTarget(srv.url, "s", "secret", timeout=2).send("ais", [{"seq": 1}])
-        srv = self.serve()
-        with self.assertRaises((OSError, RuntimeError)):
-            up.HttpsTarget(srv.url, "s", "wrong-token", timeout=2).send("ais", [{"seq": 1}])
+    def test_http_errors_and_redirects_raise(self):
+        for status in (307, 400, 403, 500, 502, 503):
+            with self.assertRaises(RuntimeError, msg=status):
+                self.target(FakeResponse(status, {"error": "x"})).send("ais", [{"seq": 1}])
 
-    def test_redirect_is_not_followed(self):
-        srv = self.serve("redirect")
-        with self.assertRaises((OSError, RuntimeError)):
-            up.HttpsTarget(srv.url, "s", "secret", timeout=2).send("ais", [{"seq": 1}])
-        self.assertEqual(len(srv.requests), 1)
+    def test_401_drops_cached_identity_token(self):
+        t = self.target(FakeResponse(401, {"detail": "unauthorized"}))
+        with self.assertRaises(RuntimeError):
+            t.send("ais", [{"seq": 1}])
+        self.assertEqual(t.auth.invalidated, 1)
 
-    def test_timeout_raises(self):
-        srv = self.serve("slow")
-        with self.assertRaises((OSError, RuntimeError)):
-            up.HttpsTarget(srv.url, "s", "secret", timeout=0.5).send("ais", [{"seq": 1}])
+    def test_batch_rules(self):
+        t = self.target()
+        for kind, recs in (("ais", []), ("other", [{"seq": 1}]), ("ais", [{"seq": i} for i in range(501)])):
+            with self.assertRaises(ValueError):
+                t.send(kind, recs)
+        self.assertEqual(up.Publisher(None, None, batch_size=2000).batch_size, 500)   # Firestore batch limit
 
     def test_url_rules(self):
-        for bad in ("http://example.com/ingest", "https://user:pw@example.com/ingest",
-                    "https://example.com/ingest?k=1", "ftp://example.com/ingest"):
+        for bad in ("http://svc.example.run.app/ingest", "https://svc.example.run.app/other",
+                    "https://u:p@svc.example.run.app/ingest", "https://svc.example.run.app/ingest?x=1"):
             with self.assertRaises(ValueError, msg=bad):
-                up.HttpsTarget(bad, "s", "t")
+                up.HttpsTarget(bad, "s", "k")
         with self.assertRaises(ValueError):
-            up.HttpsTarget("https://example.com/ingest", "s", "")
-        up.HttpsTarget("https://example.com/ingest", "s", "t")      # remote: HTTPS only
-        up.HttpsTarget("http://127.0.0.1:8080/ingest", "s", "t")    # loopback (tests, tunnels) may be plain
+            up.HttpsTarget("https://svc.example.run.app/ingest", "s", "")
 
-    def test_make_target_https(self):
-        t = up.make_target({"stationId": "s", "token": "t",
-                            "target": {"type": "https", "url": "https://example.com/ingest", "timeout": 7}})
-        self.assertIsInstance(t, up.HttpsTarget)
-        self.assertEqual(t.timeout, 7)
+    def test_tcp_target_is_gone(self):
+        self.assertFalse(hasattr(up, "TcpTarget"))
+        with self.assertRaises(ValueError):
+            up.make_target({"stationId": "s", "token": "k", "target": {"type": "tcp"}})
 
-    def test_uplink_caps_batches_at_ingest_limit(self):
-        # Firestore rejects >500 writes per batch: a bigger batch would fail forever and block the spool.
+    def test_construction_needs_no_network(self):
+        t = up.make_target({"stationId": "s", "token": "k",
+                            "target": {"type": "https", "url": "https://svc.example.run.app/ingest"}})
+        self.assertIsNone(t.auth.token)                     # nothing fetched until the first send
+
+    def test_identity_token_is_cached_until_near_expiry(self):
+        auth = up.CloudRunAuth(FakeSession(), timeout=2)
+        auth.token, auth.expiry = "cached", time.time() + 1000
+        self.assertEqual(auth.get_id_token(), "cached")     # no Google call while > 5 min left
+
+    def test_rejects_impersonation_credential_config(self):
         with tempfile.TemporaryDirectory() as d:
-            app = up.Uplink({"stationId": "s", "token": "t", "udpPort": 0, "batchSize": 2000,
-                             "spool": os.path.join(d, "spool.db"),
-                             "target": {"type": "https", "url": "https://example.com/ingest"}})
-            self.assertEqual(app.publisher.batch_size, 500)
-            app.udp.close()
-            app.spool.close()
-
-    def test_target_override_file_switches_target_and_token(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = lambda n: os.path.join(d, n)
-            with open(p("token"), "w") as f:
-                f.write("tcp-token\n")
-            with open(p("ingest-key"), "w") as f:
-                f.write("ingest-key\n")
-            cfg = {"stationId": "s", "tokenFile": p("token"), "targetFile": p("target.json"),
-                   "target": {"type": "tcp", "host": "127.0.0.1", "port": 5000}}
-            with open(p("config.json"), "w") as f:
-                json.dump(cfg, f)
-            c = up.load_config(p("config.json"))             # no override file: TCP as configured
-            self.assertEqual((c["target"]["type"], c["token"]), ("tcp", "tcp-token"))
-            with open(p("target.json"), "w") as f:
-                json.dump({"type": "https", "url": "https://example.com/ingest", "tokenFile": p("ingest-key")}, f)
-            c = up.load_config(p("config.json"))
-            self.assertEqual((c["target"]["type"], c["token"]), ("https", "ingest-key"))
-            self.assertIsInstance(up.make_target(c), up.HttpsTarget)
-
-    def test_publisher_keeps_rows_when_ingest_fails(self):
-        srv = self.serve("status:503")
-        with tempfile.TemporaryDirectory() as d:
-            s = up.Spool(os.path.join(d, "spool.db"))
-            s.add("ais", {"i": 0})
-            pub = up.Publisher(s, up.HttpsTarget(srv.url, "s", "secret", timeout=2), kinds=("ais",))
-            self.assertFalse(pub.publish_once())
-            self.assertEqual(s.stats()["backlog"], 1)
-            srv.mode = "ok"
-            self.assertTrue(pub.publish_once())
-            self.assertEqual(s.stats()["backlog"], 0)
-            s.close()
+            path = os.path.join(d, "wif.json")
+            with open(path, "w") as f:
+                json.dump({"type": "external_account", "service_account_impersonation_url": "https://x"}, f)
+            with mock.patch.dict(os.environ, {"GOOGLE_APPLICATION_CREDENTIALS": path}):
+                with self.assertRaises(ValueError):
+                    up.CloudRunAuth(FakeSession(), timeout=2).get_id_token()
 
 
 class StatsTests(unittest.TestCase):
@@ -410,29 +320,61 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(st.take_minute(now=140)["msgsA"], 0)   # counters reset each minute
 
 
+
+class RecordingTarget:
+    def __init__(self):
+        self.batches = []
+
+    def send(self, kind, records):
+        self.batches.append((kind, records))
+        return records[-1]["seq"]
+
+    def close(self):
+        pass
+
+
+class MissingSecretsTests(TmpDir):
+    def test_uplink_without_token_still_spools_and_reports(self):
+        # Secrets arrive separately; until then AIS must be kept, not lost.
+        cfg_path = os.path.join(self.tmp.name, "config.json")
+        with open(cfg_path, "w") as f:
+            json.dump({"stationId": "s", "tokenFile": os.path.join(self.tmp.name, "missing-token"),
+                       "udpPort": 0, "spool": self.db,
+                       "target": {"type": "https", "url": "https://svc.example.run.app/ingest"}}, f)
+        with mock.patch.dict(os.environ, ENV):
+            app = up.Uplink(up.load_config(cfg_path))
+        app.spool.add("ais", {"i": 0})
+        self.assertFalse(app.publisher.publish_once())
+        self.assertIn("token", app.publisher.last_error)
+        self.assertEqual(app.spool.stats()["backlog"], 1)
+        app.udp.close()
+        app.spool.close()
+
+
 class EndToEndTests(TmpDir):
-    def test_udp_to_server(self):
-        srv = FakeServer()
-        cfg = {"stationId": "ferrydot-01", "token": "secret", "udpPort": 0, "spool": self.db,
-               "target": {"type": "tcp", "host": "127.0.0.1", "port": srv.port},
+    def test_udp_to_target(self):
+        target = RecordingTarget()
+        cfg = {"stationId": "ferrydot-01", "token": "k", "udpPort": 0, "spool": self.db,
+               "target": {"type": "https", "url": "https://svc.example.run.app/ingest"},
                "publishInterval": 0.2, "healthInterval": 0.5, "silentRestartS": 0}
-        app = up.Uplink(cfg)
+        app = up.Uplink(cfg, target=target)
         th = threading.Thread(target=app.run, daemon=True)
         th.start()
         tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         tx.sendto(json.dumps(SAMPLE).encode(), ("127.0.0.1", app.udp_port))
         tx.sendto(json.dumps(TWO_PART).encode(), ("127.0.0.1", app.udp_port))
+        tx.close()
         deadline = time.time() + 5
         while time.time() < deadline and not (
-                any(b["kind"] == "ais" and b["lastSeq"] >= 2 for b in srv.batches)
-                and any(b["kind"] == "health" for b in srv.batches)):
+                sum(len(r) for k, r in target.batches if k == "ais") >= 2
+                and any(k == "health" for k, _ in target.batches)):
             time.sleep(0.05)
         app.stop()
-        th.join(3)
-        ais = [r for b in srv.batches if b["kind"] == "ais" for r in b["records"]]
+        th.join(5)
+        ais = [r for k, recs in target.batches if k == "ais" for r in recs]
         self.assertEqual([r["seq"] for r in ais], [1, 2])
         self.assertEqual(len(ais[1]["nmea"]), 2)
-        health = [r for b in srv.batches if b["kind"] == "health" for r in b["records"]]
+        health = [r for k, recs in target.batches if k == "health" for r in recs]
         self.assertTrue(health)
         for key in ("uptimeS", "bootCount", "clockSynced", "msgsA", "msgsB", "backlog",
                     "oldestUnsentAgeS", "dropped", "freeDiskBytes", "cpuTempC", "versions"):

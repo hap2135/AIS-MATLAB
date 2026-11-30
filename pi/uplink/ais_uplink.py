@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""ais-uplink: receive AIS-catcher JSON over UDP, spool it on disk, forward it with acknowledgements.
+"""Receive AIS-catcher UDP JSON, persist it in SQLite, and publish to private Cloud Run.
 
-AIS-catcher -> UDP 127.0.0.1 -> SQLite spool (survives power cuts) -> target (phase 1: TCP to the
-MATLAB server through an SSH reverse tunnel; later: Pub/Sub). Rows are deleted only after the
-target acknowledges them. A health record is spooled every minute alongside the AIS messages.
-
-Standard library only. Run:  python3 ais_uplink.py --config /etc/ais-uplink/config.json
+Based on hap2135/AIS-MATLAB, pi/uplink/ais_uplink.py (v1.0.0).
+Run: python3 ais_uplink.py --config /etc/ais-uplink/config.json
+Dependencies: google-auth, requests, cryptography, pyopenssl.
 """
-
 import argparse
 import json
+import math
 import os
 import platform
 import shutil
@@ -22,16 +20,14 @@ import threading
 import time
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "1.0.0"
+VERSION = "1.1.0-https-wif"
 DAY = 86400.0
 
 
-# ---------------------------------------------------------------- records
+# AIS-catcher input
 
 def parse_datagram(data):
-    """One AIS-catcher JSON datagram -> dict, or None if it is not a JSON object."""
     try:
         msg = json.loads(data.decode("utf-8", "replace"))
     except ValueError:
@@ -43,33 +39,35 @@ def iso_utc(t):
     return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def record_from_aiscatcher(msg, clock_synced):
-    """AIS-catcher JSON (-o 3 / JSON on) -> the uplink record (spec section 3), or None."""
     nmea = msg.get("nmea")
-    if msg.get("class") != "AIS" or not isinstance(nmea, list) or not nmea \
-            or not all(isinstance(s, str) for s in nmea):
+    if msg.get("class") != "AIS" or not isinstance(nmea, list) or not nmea or not all(isinstance(s, str) for s in nmea):
         return None
     t = msg.get("rxuxtime")
-    t = float(t) if isinstance(t, (int, float)) else time.time()
+    try:
+        stamp = iso_utc(float(t) if finite_number(t) else time.time())
+    except (ValueError, OverflowError, OSError):
+        return None
     power, ppm = msg.get("signalpower"), msg.get("ppm")
     return {
-        "time": iso_utc(t),
+        "time": stamp,
         "clockSynced": bool(clock_synced),
         "channel": msg.get("channel"),
-        "signalLevelDb": round(power, 1) if isinstance(power, (int, float)) else None,
-        "ppm": round(ppm, 2) if isinstance(ppm, (int, float)) else None,
+        "signalLevelDb": round(power, 1) if finite_number(power) else None,
+        "ppm": round(ppm, 2) if finite_number(ppm) else None,
         "nmea": nmea,
     }
 
 
-# ---------------------------------------------------------------- spool
+# Persistent queue: same tables, keys and sequence counters as upstream.
 
 class Spool:
-    """SQLite spool. Sequence numbers are per kind, persistent and never reused."""
-
     def __init__(self, path, max_unsent=None, max_age_s=30 * DAY, max_bytes=20e9, keep_sent_s=2 * DAY):
-        self.max_unsent, self.max_age_s, self.max_bytes, self.keep_sent_s = \
-            max_unsent, max_age_s, max_bytes, keep_sent_s
+        self.max_unsent, self.max_age_s, self.max_bytes, self.keep_sent_s = max_unsent, max_age_s, max_bytes, keep_sent_s
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -81,7 +79,6 @@ class Spool:
         self.db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value)")
         self.in_tx = False
 
-    # meta helpers (call with lock held)
     def get_meta(self, key, default=None):
         with self.lock:
             row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -104,23 +101,20 @@ class Spool:
                 self.in_tx = False
 
     def add(self, kind, record, now=None):
-        """Spool a record; returns its sequence number. Durable after the next commit()."""
         with self.lock:
             self._begin()
             seq = int(self.get_meta("seq:" + kind, 0)) + 1
             self.db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", ("seq:" + kind, seq))
             self.db.execute("INSERT INTO msgs (kind, seq, created, body) VALUES (?, ?, ?, ?)",
-                            (kind, seq, time.time() if now is None else now,
-                             json.dumps(record, separators=(",", ":"))))
+                            (kind, seq, time.time() if now is None else now, json.dumps(record, separators=(",", ":"))))
             return seq
 
     def pending(self, kind, limit):
-        """Oldest unsent rows. Commits first: never hand out a row (or seq) a power cut could undo."""
         with self.lock:
             self.commit()
-            rows =self.db.execute("SELECT seq, body FROM msgs WHERE kind=? AND sent=0 ORDER BY seq LIMIT ?",
+            rows = self.db.execute("SELECT seq, body FROM msgs WHERE kind=? AND sent=0 ORDER BY seq LIMIT ?",
                                    (kind, limit)).fetchall()
-        return [dict({"seq": seq}, **json.loads(body)) for seq, body in rows]
+        return [dict(json.loads(body), seq=seq) for seq, body in rows]
 
     def mark_sent(self, kind, upto_seq):
         with self.lock:
@@ -136,7 +130,6 @@ class Spool:
         return n
 
     def prune(self, now=None):
-        """Delete old sent rows; drop the oldest unsent rows beyond the caps (counted in 'dropped')."""
         now = time.time() if now is None else now
         with self.lock:
             self._begin()
@@ -145,8 +138,7 @@ class Spool:
             if self.max_unsent is not None:
                 n = self.db.execute("SELECT COUNT(*) FROM msgs WHERE sent=0").fetchone()[0]
                 if n > self.max_unsent:
-                    self._drop("rowid IN (SELECT rowid FROM msgs WHERE sent=0 ORDER BY created, rowid LIMIT ?)",
-                               (n - self.max_unsent,))
+                    self._drop("rowid IN (SELECT rowid FROM msgs WHERE sent=0 ORDER BY created, rowid LIMIT ?)", (n - self.max_unsent,))
             size = self.db.execute("SELECT COALESCE(SUM(LENGTH(body)),0) FROM msgs WHERE sent=0").fetchone()[0]
             while size > self.max_bytes:
                 self._drop("rowid IN (SELECT rowid FROM msgs WHERE sent=0 ORDER BY created, rowid LIMIT 10000)")
@@ -166,138 +158,171 @@ class Spool:
             self.db.close()
 
 
-# ---------------------------------------------------------------- targets
+# Cloud Run authentication and HTTPS transport (no SSH or TCP target).
 
-class TcpTarget:
-    """Phase-1 target: newline-delimited JSON batches over TCP; the server replies {"ack": lastSeq}
-    after writing the batch to disk."""
+class CloudRunAuth:
+    def __init__(self, session, timeout=15):
+        self.session = session
+        self.timeout = timeout
+        self.audience = os.environ["AIS_SERVICE_URL"].rstrip("/")
+        self.service_account = os.environ["AIS_SERVICE_ACCOUNT"]
+        self.config_file = os.environ["GOOGLE_APPLICATION_CREDENTIALS"]
+        self.credentials = None
+        self.token = None
+        self.expiry = 0
+        # Do not contact Google during initialization. Reception works offline.
 
-    def __init__(self, host, port, station_id, token, timeout=15):
-        self.host, self.port, self.station_id, self.token, self.timeout = host, port, station_id, token, timeout
-        self.sock = self.file = None
+    def get_id_token(self):
+        if self.token and time.time() < self.expiry - 300:
+            return self.token
 
-    def close(self):
-        for obj in (self.file, self.sock):
-            try:
-                if obj is not None:
-                    obj.close()
-            except OSError:
-                pass
-        self.sock = self.file = None
+        import google.auth
+        from google.auth import jwt
+        from google.auth.transport.requests import Request
 
-    def send(self, kind, records):
-        batch = {"kind": kind, "stationId": self.station_id, "token": self.token,
-                 "firstSeq": records[0]["seq"], "lastSeq": records[-1]["seq"], "records": records}
-        try:
-            if self.sock is None:
-                self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-                self.file = self.sock.makefile("rwb")
-            self.file.write(json.dumps(batch, separators=(",", ":")).encode() + b"\n")
-            self.file.flush()
-            line = self.file.readline()
-            if not line:
-                raise ConnectionError("server closed the connection")
-            reply = json.loads(line)
-            if not isinstance(reply, dict) or not isinstance(reply.get("ack"), int):
-                raise RuntimeError("server refused batch: %s" % line[:200])
-            return reply["ack"]
-        except Exception:
-            self.close()
-            raise
+        if self.credentials is None:
+            with open(self.config_file) as f:
+                config = json.load(f)
+            if config.get("type") != "external_account" or config.get("service_account_impersonation_url"):
+                raise ValueError("Use the direct WIF external_account configuration without service_account_impersonation_url")
+            self.credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
 
+        if not self.credentials.valid:
+            auth_request = Request()
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None                                 # a redirect is an error, never followed
+            def bounded_request(*args, **kwargs):
+                kwargs["timeout"] = self.timeout
+                return auth_request(*args, **kwargs)
+
+            self.credentials.refresh(bounded_request)
+
+        url = ("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
+               f"{self.service_account}:generateIdToken")
+        response = self.session.post(url,
+            headers={"Authorization": f"Bearer {self.credentials.token}"},
+            json={"audience": self.audience, "includeEmail": True},
+            timeout=self.timeout, allow_redirects=False)
+        if response.status_code != 200:
+            raise RuntimeError(f"generateIdToken failed: HTTP {response.status_code}: {response.text[:500]}")
+        token = response.json()["token"]
+        claims = jwt.decode(token, verify=False)  # cache expiry only; Cloud Run verifies the token
+        self.expiry = claims["exp"]
+        self.token = token
+        return token
+
+    def invalidate(self):
+        self.token = None
+        self.expiry = 0
 
 
 class HttpsTarget:
-    """POST each batch as JSON to the ingest service (irtlab/ais_retriever: Cloud Run + Firestore).
-    The token goes in an Authorization: Bearer header. Success = 2xx with {"ack": lastSeq}.
-    HTTPS is required except on loopback (tests, or a local tunnel). Adapted from a friend's
-    https_target.py."""
-
-    MAX_BATCH = 500                                 # Firestore writes at most 500 documents per batch
-
     def __init__(self, url, station_id, token, timeout=15):
-        p = urlsplit(url)
-        loopback = p.hostname in ("127.0.0.1", "localhost", "::1")
-        if not (p.scheme == "https" or (p.scheme == "http" and loopback)) or not p.hostname \
-                or p.username or p.password or p.query or p.fragment:
-            raise ValueError("ingest URL must be https://host/... without credentials, query or fragment")
-        if not token:
-            raise ValueError("missing ingest token")
+        import requests
+
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.fragment or parsed.query or parsed.path != "/ingest"):
+            raise ValueError("Expected an HTTPS URL ending in /ingest")
+        if not token or timeout <= 0:
+            raise ValueError("Missing API key or invalid timeout")
         self.url, self.station_id, self.token, self.timeout = url, station_id, token, timeout
-        self.opener = build_opener(_NoRedirect())   # default TLS certificate verification
+        self.session = requests.Session()
+        self.auth = CloudRunAuth(self.session, timeout)
 
     def send(self, kind, records):
-        last = records[-1]["seq"]
-        batch = {"kind": kind, "stationId": self.station_id, "firstSeq": records[0]["seq"],
-                 "lastSeq": last, "records": records}
-        req = Request(self.url, method="POST",
-                      data=json.dumps(batch, separators=(",", ":"), allow_nan=False).encode(),
-                      headers={"Authorization": "Bearer " + self.token,
-                               "Content-Type": "application/json", "Accept": "application/json"})
-        with self.opener.open(req, timeout=self.timeout) as response:   # HTTPError (OSError) on 4xx/5xx
-            if not 200 <= response.status < 300:
-                raise RuntimeError("ingest returned HTTP %d" % response.status)
-            reply = json.loads(response.read(8192))
-        if not isinstance(reply, dict) or type(reply.get("ack")) is not int or reply["ack"] != last:
-            raise RuntimeError("ingest did not acknowledge the whole batch: %r" % (reply,))
-        return last
+        if kind not in ("ais", "health") or not records or len(records) > 500:
+            raise ValueError("Invalid batch kind or size")
+        first_seq, last_seq = records[0]["seq"], records[-1]["seq"]
+        batch = {"kind": kind, "stationId": self.station_id,
+                 "firstSeq": first_seq, "lastSeq": last_seq, "records": records}
+        # Strict JSON; use the same payload and sequence numbers on retransmission.
+        body = json.dumps(batch, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        response = self.session.post(self.url, data=body,
+            headers={"Authorization": f"Bearer {self.token}",
+                     "X-Serverless-Authorization": f"Bearer {self.auth.get_id_token()}",
+                     "Content-Type": "application/json", "Accept": "application/json"},
+            timeout=self.timeout, allow_redirects=False)
+        if response.status_code == 401:
+            self.auth.invalidate()
+        if not 200 <= response.status_code < 300:
+            raise RuntimeError(f"ingest failed: HTTP {response.status_code}: {response.text[:300]}")
+        reply = response.json()
+        if not isinstance(reply, dict) or type(reply.get("ack")) is not int or reply["ack"] != last_seq:
+            raise RuntimeError(f"Invalid ACK; expected {last_seq}")
+        return last_seq
+
+    def close(self):
+        self.session.close()
+
+
+class NotConfiguredTarget:
+    """Stands in while a secret is missing: every send fails, so AIS stays spooled until it is fixed."""
+
+    def __init__(self, reason):
+        self.reason = reason
+
+    def send(self, kind, records):
+        raise RuntimeError("not configured: " + self.reason)
 
     def close(self):
         pass
 
 
+def target_or_placeholder(cfg):
+    try:
+        return make_target(cfg)
+    except (ValueError, KeyError) as e:   # missing token (ValueError) or environment variable (KeyError)
+        return NotConfiguredTarget("%s: %s (check /etc/ais-uplink/token and uplink.env)" % (type(e).__name__, e))
+
+
 def make_target(cfg):
     t = cfg["target"]
-    if t.get("type") == "https":
-        return HttpsTarget(t["url"], cfg["stationId"], cfg["token"], float(t.get("timeout", 15)))
-    if t.get("type", "tcp") == "tcp":
-        return TcpTarget(t.get("host", "127.0.0.1"), int(t.get("port", 5000)), cfg["stationId"],
-                         cfg["token"], float(t.get("timeout", 15)))
-    raise ValueError("unknown target type %r" % t.get("type"))
+    if t.get("type") != "https":
+        raise ValueError("Set target.type to https in config.json")
+    return HttpsTarget(t["url"], cfg["stationId"], cfg["token"], float(t.get("timeout", 15)))
 
 
-# ---------------------------------------------------------------- publisher
+# Publisher
 
 class Publisher:
-    def __init__(self, spool, target, batch_size=500, interval=5.0, max_backoff=60.0, kinds=("ais", "health")):
-        self.spool, self.target, self.batch_size, self.interval, self.max_backoff, self.kinds = \
-            spool, target, batch_size, interval, max_backoff, kinds
+    def __init__(self, spool, target, batch_size=500, interval=5.0, max_backoff=60.0, kinds=("ais", "health"), stop_event=None):
+        self.spool, self.target = spool, target
+        self.batch_size = min(500, int(batch_size))
+        if self.batch_size <= 0 or interval <= 0:
+            raise ValueError("batchSize and publishInterval must be positive")
+        self.interval, self.max_backoff, self.kinds = interval, max_backoff, kinds
+        self.stop_event = stop_event or threading.Event()
         self.failures = 0
         self.last_error = None
         self.last_success = None
 
     def publish_once(self):
-        """Send everything pending, oldest first. False if the target failed (rows stay spooled)."""
         try:
             for kind in self.kinds:
-                while True:
+                while not self.stop_event.is_set():
                     rows = self.spool.pending(kind, self.batch_size)
                     if not rows:
                         break
                     ack = self.target.send(kind, rows)
-                    if ack >= rows[0]["seq"]:
-                        self.spool.mark_sent(kind, min(ack, rows[-1]["seq"]))
-                    if ack < rows[-1]["seq"]:
-                        break                       # partial acknowledgement: try again next round
-        except Exception as e:                      # network, protocol or server problems
+                    if type(ack) is not int or ack != rows[-1]["seq"]:
+                        raise RuntimeError("Incomplete or invalid acknowledgement")
+                    self.spool.mark_sent(kind, ack)
+        except Exception as e:
             self.failures += 1
             self.last_error = "%s: %s" % (type(e).__name__, e)
             return False
         self.failures = 0
+        self.last_error = None
         self.last_success = time.time()
         return True
 
     def next_delay(self):
         if self.failures == 0:
             return self.interval
-        return min(self.max_backoff, 2.0 ** self.failures)
+        return min(self.max_backoff, 2.0 ** min(self.failures, 30))
 
 
-# ---------------------------------------------------------------- receive statistics
+# Receive statistics and system health
 
 class RxStats:
     def __init__(self, reference_mmsi=3669982):
@@ -318,7 +343,7 @@ class RxStats:
             ch = msg.get("channel")
             if ch in self.count:
                 self.count[ch] += 1
-                if isinstance(msg.get("signalpower"), (int, float)):
+                if finite_number(msg.get("signalpower")):
                     self.power[ch] += msg["signalpower"]
             self.last_any = now
             if msg.get("mmsi") == self.reference_mmsi:
@@ -339,8 +364,6 @@ class RxStats:
         with self.lock:
             return now - (self.start if self.last_any is None else self.last_any)
 
-
-# ---------------------------------------------------------------- system helpers
 
 def run_text(cmd, timeout=5):
     try:
@@ -389,24 +412,22 @@ def sd_notify(state):
         pass
 
 
-# ---------------------------------------------------------------- the service
+# Service lifecycle
 
 class Uplink:
     DEFAULTS = {"udpHost": "127.0.0.1", "udpPort": 10110, "publishInterval": 5.0, "batchSize": 500,
                 "healthInterval": 60.0, "silentRestartS": 600.0, "referenceMmsi": 3669982,
                 "maxAgeDays": 30, "maxBytes": 20e9, "keepSentDays": 2,
-                "restartCommand": ["/usr/bin/systemctl", "restart", "ais-catcher.service"]}  # polkit rule
+                "restartCommand": ["/usr/bin/systemctl", "restart", "ais-catcher.service"]}
 
     def __init__(self, cfg, target=None):
         self.cfg = dict(self.DEFAULTS, **cfg)
         c = self.cfg
+        self.stop_event = threading.Event()
         self.spool = Spool(c["spool"], max_age_s=c["maxAgeDays"] * DAY, max_bytes=c["maxBytes"],
                            keep_sent_s=c["keepSentDays"] * DAY)
-        target = target or make_target(c)
-        batch = min(int(c["batchSize"]), getattr(target, "MAX_BATCH", int(c["batchSize"])))
-        self.publisher = Publisher(self.spool, target, batch, c["publishInterval"])
+        self.publisher = Publisher(self.spool, target or target_or_placeholder(c), c["batchSize"], c["publishInterval"], stop_event=self.stop_event)
         self.stats = RxStats(c["referenceMmsi"])
-        self.stop_event = threading.Event()
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
         self.udp.bind((c["udpHost"], int(c["udpPort"])))
@@ -463,7 +484,8 @@ class Uplink:
 
     def publish_loop(self):
         while not self.stop_event.is_set():
-            self.publisher.publish_once()
+            if not self.publisher.publish_once():
+                print("publish failed: " + str(self.publisher.last_error), flush=True)
             self.stop_event.wait(self.publisher.next_delay())
 
     def health_record(self):
@@ -494,32 +516,36 @@ class Uplink:
         for t in threads:
             t.start()
         sd_notify("READY=1")
-        print("ais-uplink %s: UDP %s:%d -> %s" % (VERSION, self.cfg["udpHost"], self.udp_port,
-                                                  self.cfg["target"]), flush=True)
+        print("ais-uplink %s: UDP %s:%d -> %s" % (VERSION, self.cfg["udpHost"], self.udp_port, self.cfg["target"]), flush=True)
         next_health = time.time() + self.cfg["healthInterval"]
         next_prune = time.time()
-        while not self.stop_event.is_set():
-            now = time.time()
-            if now >= next_health:
-                next_health += self.cfg["healthInterval"]
-                rec = self.health_record()
-                self.spool.add("health", rec)
-                self.spool.commit()
-                print("health: A %s B %s backlog %s dropped %s ref %ss %s" % (
-                    rec["msgsA"], rec["msgsB"], rec["backlog"], rec["dropped"], rec["referenceAgeS"],
-                    rec["lastPublishError"] or "ok"), flush=True)
-            if now >= next_prune:
-                next_prune = now + 3600
-                self.spool.prune()
-            self.check_silence()
-            if all(t.is_alive() for t in threads):
-                sd_notify("WATCHDOG=1")             # stop pinging if a worker died: systemd restarts us
-            self.stop_event.wait(0.2)
-        for t in threads:
-            t.join(5)
-        getattr(self.publisher.target, "close", lambda: None)()
-        self.udp.close()
-        self.spool.close()
+        try:
+            while not self.stop_event.is_set():
+                now = time.time()
+                if now >= next_health:
+                    next_health = now + self.cfg["healthInterval"]
+                    rec = self.health_record()
+                    self.spool.add("health", rec)
+                    self.spool.commit()
+                    print("health: A %s B %s backlog %s dropped %s ref %ss %s" % (
+                        rec["msgsA"], rec["msgsB"], rec["backlog"], rec["dropped"], rec["referenceAgeS"],
+                        rec["lastPublishError"] or "ok"), flush=True)
+                if now >= next_prune:
+                    next_prune = now + 3600
+                    self.spool.prune()
+                self.check_silence()
+                if not all(t.is_alive() for t in threads):
+                    raise RuntimeError("Uplink worker stopped unexpectedly")
+                sd_notify("WATCHDOG=1")
+                self.stop_event.wait(0.2)
+        finally:
+            self.stop()
+            # Finish in-flight publishing before closing SQLite; systemd may enforce its own stop timeout.
+            for t in threads:
+                t.join()
+            self.publisher.target.close()
+            self.udp.close()
+            self.spool.close()
 
     def stop(self):
         self.stop_event.set()
@@ -528,18 +554,10 @@ class Uplink:
 def load_config(path):
     with open(path) as f:
         cfg = json.load(f)
-    # Optional Pi-only override (not in git, kept by setup.sh), e.g. the HTTPS ingest target with
-    # its own key: {"type": "https", "url": "https://.../ingest", "tokenFile": "/etc/ais-uplink/ingest-key"}
-    target_file = cfg.get("targetFile")
-    if target_file and os.path.isfile(target_file):
-        with open(target_file) as f:
-            cfg["target"] = json.load(f)
-        if cfg["target"].get("tokenFile"):
-            cfg["token"] = read_text(cfg["target"]["tokenFile"])
     if "tokenFile" in cfg and "token" not in cfg:
         cfg["token"] = read_text(cfg["tokenFile"])
     if not cfg.get("token"):
-        raise SystemExit("config: no token (set token or tokenFile)")
+        print("config: no token yet (%s): receiving and spooling, not publishing" % cfg.get("tokenFile"), flush=True)
     return cfg
 
 

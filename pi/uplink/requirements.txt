@@ -1,0 +1,15 @@
+# ais-uplink dependencies (venv /opt/ais-uplink/venv). Required: google-auth>=2.39.0 (X.509
+# workload identity federation), requests, cryptography, pyopenssl. Pinned as resolved on the Pi
+# (Python 3.13, aarch64) on 2026-11-30.
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+cryptography==50.0.2
+google-auth==2.63.1
+idna==3.20
+pyasn1==0.6.5
+pyasn1_modules==0.4.2
+pycparser==3.12
+pyOpenSSL==26.4.0
+requests==2.34.2
+urllib3==2.8.0

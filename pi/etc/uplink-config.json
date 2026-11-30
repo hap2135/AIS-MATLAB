@@ -1,11 +1,14 @@
 {
   "stationId": "ferrydot-01",
   "tokenFile": "/etc/ais-uplink/token",
-  "targetFile": "/etc/ais-uplink/target.json",
   "udpHost": "127.0.0.1",
   "udpPort": 10110,
   "spool": "/var/lib/ais-uplink/spool.db",
-  "target": {"type": "tcp", "host": "127.0.0.1", "port": 5000, "timeout": 15},
+  "target": {
+    "type": "https",
+    "url": "https://ais-retriever-640968561225.us-east4.run.app/ingest",
+    "timeout": 15
+  },
   "publishInterval": 5,
   "batchSize": 500,
   "healthInterval": 60,

@@ -1,5 +1,5 @@
 [Unit]
-Description=ais-uplink (spool AIS-catcher messages and forward them with acknowledgements)
+Description=ais-uplink (spool AIS-catcher messages, publish them to the Cloud Run ingest service)
 Wants=network-online.target
 After=network-online.target ais-catcher.service
 StartLimitIntervalSec=0
@@ -9,7 +9,8 @@ Type=notify
 NotifyAccess=main
 User=aisuplink
 Group=aisuplink
-ExecStart=/usr/bin/python3 /opt/ais-uplink/ais_uplink.py --config /etc/ais-uplink/config.json
+EnvironmentFile=/etc/ais-uplink/uplink.env
+ExecStart=/opt/ais-uplink/venv/bin/python /opt/ais-uplink/ais_uplink.py --config /etc/ais-uplink/config.json
 Restart=always
 RestartSec=5
 WatchdogSec=120

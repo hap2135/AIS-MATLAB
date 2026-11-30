@@ -121,33 +121,23 @@ a listed name under a different MMSI (how `none`/`candidate` vessels get resolve
 `aisNamesMatch` compares names allowing AIS abbreviations ("ADM", "GOV") and the 20-character
 truncation. Names only arrive in Type 5/24 messages (every 6 min), so run at least 15 min.
 
-### Pi station: `pi/` + aisStationServer.m (phase 1)
+### Pi station: `pi/` (publishes to Cloud Run)
 
 The Raspberry Pi 5 `ferrydot` (`ssh ferrydot@100.78.122.20`) receives AIS around the clock with
-AIS-catcher (pinned .deb, held) and `ais-uplink` (Python, SQLite spool, per-kind `seq`, deletes only
-what the PC acknowledged). Both are systemd services with `Restart=always`. Design:
-`docs/superpowers/specs/2026-11-21-pi-ais-station-design.md`; install, wire format and recovery:
-`pi/README.md`.
+AIS-catcher (pinned .deb, held) and `ais-uplink` (Python in a pinned venv, SQLite spool, per-kind
+`seq`), and publishes by HTTPS POST to the private Cloud Run ingest service
+`https://ais-retriever-640968561225.us-east4.run.app/ingest` (irtlab/ais_retriever, Firestore;
+dashboard irtlab/ais_retriever_ui). Install, wire format, secrets and recovery: `pi/README.md`.
+Design: `docs/superpowers/specs/2026-11-21-pi-ais-station-design.md`.
 
-```matlab
-srv = aisStationServer;        % SSH reverse tunnel + 127.0.0.1:5000 server + live window, in the background
-srv.Gaps, srv.LatestHealth     % seq gaps; the Pi's last health record (every 60 s)
-delete(srv)                    % or close the window; the Pi spools until the next start
-```
-
-- The PC opens `ssh -R 5000:127.0.0.1:5000` to the Pi, so Tailscale Shields Up stays on and the
-  Pi listens on nothing but SSH. The token is `%USERPROFILE%\.ais-station\token` (Pi:
-  `/etc/ais-uplink/token`), not in git.
-- Logs are in the `aisReceive` format plus `seq`, `stationId`, `clockSynced`, `ppm`;
-  `station_health_<stamp>.jsonl`; `station_state.mat` keeps the last seq so restarts don't duplicate.
-- `snrDb` is null in these logs (AIS-catcher gives signal level, not noise); the plotting tools
-  accept that and `plotVesselTrack` shows signal level instead.
-- No Instrument Control Toolbox, so the server is a Java NIO socket polled by a timer.
-- Alternative target: HTTPS POST to the irtlab/ais_retriever ingest service (Cloud Run +
-  Firestore). Switch on the Pi with `sudo ~/ais-station/pi/set-target.sh https <url>` / `tcp`;
-  see `pi/README.md`. Never pipe a sudo password into that script (it reads the key from stdin).
-- Pi tests: `cd ~/ais-station/pi/uplink && python3 -m unittest test_ais_uplink`. PC:
-  `runtests('testAisStationServer')`.
+- TCP to the PC was removed on 2026-11-30 (with `aisStationServer.m` and the SSH tunnel); MATLAB
+  no longer receives the Pi's data live. The plotting tools still accept logs with `snrDb: null`.
+- Auth: `INGEST_API_KEY` in `/etc/ais-uplink/token` plus a Google ID token for the service account
+  `ais-client@ethereal-reef-515618-b8`, got by workload identity federation with an X.509
+  certificate (`/etc/ais-auth/`). Secrets are put on the Pi by hand, never in git; without them
+  the uplink keeps spooling and logs `publish failed: ... not configured`.
+- Pi tests: `cd ~/ais-station/pi/uplink && /opt/ais-uplink/venv/bin/python -m unittest test_ais_uplink`.
+- Never pipe a sudo password into a command that reads secrets from stdin.
 
 ### Decoder building blocks
 
