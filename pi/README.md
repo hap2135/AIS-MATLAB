@@ -52,7 +52,15 @@ re-sent records (document IDs include `seq` and `time`).
 | `/etc/ais-uplink/config.json` | `etc/uplink-config.json` | target URL, intervals, caps |
 | `/etc/ais-uplink/uplink.env` | `etc/uplink.env` | Google project, service account, credential paths (not secret) |
 | `/etc/ais-uplink/token` | **by hand** | `INGEST_API_KEY`, 0640 root:aisuplink |
-| `/etc/ais-auth/wif-direct.json`, `certificate_config.json`, certificate + key | **by hand**, from the GCP project owner | setup sets 0640 root:aisuplink |
+| `/etc/ais-auth/pi.key` | made on the Pi (`openssl genrsa`), never leaves it | 0640 root:aisuplink |
+| `/etc/ais-auth/pi.crt` | CSR (`CN=ais-pi-01`) signed by the pool's `AIS-Root-CA` | client cert; **expires 2027-02-28**: renew with a new CSR from the same key |
+| `/etc/ais-auth/wif-direct.json`, `certificate_config.json` | GCP console "client library config" (pool `ais-devices`, provider `ais-certificates`) | see the two fixes below |
+
+The console's `credential_config.json` needs two edits before it is installed as `wif-direct.json`:
+remove `service_account_impersonation_url` (the uplink calls `generateIdToken` directly as the
+federated identity, which holds Token Creator on `ais-client`), and make
+`certificate_config_location` absolute (`/etc/ais-auth/certificate_config.json`), because a
+relative path is resolved from the service's working directory `/`.
 | `/opt/ais-uplink/venv` | `uplink/requirements.txt` | rebuilt when the pins change |
 | `/var/lib/ais-uplink/spool.db` | created | the spool; survives reinstalls |
 
