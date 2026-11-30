@@ -68,9 +68,16 @@ if [ -d /etc/ais-auth ]; then
     find /etc/ais-auth -type d -exec chmod 0750 {} +
     find /etc/ais-auth -type f -exec chmod 0640 {} +
 fi
-for f in /etc/ais-auth/wif-direct.json /etc/ais-auth/certificate_config.json; do
+for f in /etc/ais-auth/wif-direct.json /etc/ais-auth/certificate_config.json /etc/ais-auth/pi.crt /etc/ais-auth/pi.key; do
     [ -s "$f" ] || { echo "   MISSING $f (workload identity federation, from the GCP project owner)"; MISSING=1; }
 done
+if [ -s /etc/ais-auth/pi.crt ]; then
+    openssl x509 \
+        -in /etc/ais-auth/pi.crt \
+        -noout -dates | sed 's/^/   pi.crt /'
+    openssl x509 -in /etc/ais-auth/pi.crt -noout -checkend $((30 * 86400)) >/dev/null \
+        || echo "   WARNING: pi.crt expires within 30 days: renew it (new CSR from the same key)"
+fi
 
 echo "== services"
 systemctl daemon-reload

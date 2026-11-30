@@ -56,6 +56,14 @@ re-sent records (document IDs include `seq` and `time`).
 | `/etc/ais-auth/pi.crt` | CSR (`CN=ais-pi-01`) signed by the pool's `AIS-Root-CA` | client cert; **expires 2027-02-28**: renew with a new CSR from the same key |
 | `/etc/ais-auth/wif-direct.json`, `certificate_config.json` | GCP console "client library config" (pool `ais-devices`, provider `ais-certificates`) | see the two fixes below |
 
+Check the certificate's validity (`/etc/ais-auth` is root-only, hence `sudo`; `setup.sh` prints it too):
+
+```
+sudo openssl x509 \
+    -in /etc/ais-auth/pi.crt \
+    -noout -dates
+```
+
 The console's `credential_config.json` needs two edits before it is installed as `wif-direct.json`:
 remove `service_account_impersonation_url` (the uplink calls `generateIdToken` directly as the
 federated identity, which holds Token Creator on `ais-client`), and make
